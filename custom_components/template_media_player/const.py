@@ -1,5 +1,7 @@
 """Constants for the Template Media Player integration."""
 
+DOMAIN = "template_media_player"
+
 CONF_MEDIA_PLAYERS = "media_players"
 CONF_BASE_MEDIA_PLAYER_ENTITY_ID = "base_media_player_entity_id"
 CONF_BROWSE_MEDIA_ENTITY_ID = "browse_media_entity_id"

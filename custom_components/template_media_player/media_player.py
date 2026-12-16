@@ -1,16 +1,17 @@
 """Template Media Player Component for Home Assistant."""
 
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from functools import partial
 import importlib
 import inspect
 import json
 import logging
-from collections.abc import Callable, Sequence
-from functools import partial
+import re
 from typing import Any, cast
 
-import homeassistant.helpers.config_validation as cv
-import voluptuous as vol
 from homeassistant.components.media_player import (
+    DATA_COMPONENT as MEDIA_PLAYER_DATA_COMPONENT,
     DOMAIN as MEDIA_PLAYER_DOMAIN,
     PLATFORM_SCHEMA as MEDIA_PLAYER_PLATFORM_SCHEMA,
     BrowseMedia,
@@ -31,14 +32,22 @@ from homeassistant.components.media_source import (
     is_media_source_id,
 )
 from homeassistant.components.template.template_entity import TemplateEntity
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError, TemplateError
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.entity_component import EntityComponent
+import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.network import is_internal_request
 from homeassistant.helpers.script import Script, ScriptRunResult, Template
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
+import voluptuous as vol
 
 from .const import (
     BROWSE_PAYLOAD_PREFIX,
@@ -97,6 +106,8 @@ _LOGGER = logging.getLogger(__name__)
 
 BRAND_ICON_URL = "/api/brands/integration/{domain}/icon.png"
 
+_URI_SCHEME = re.compile(r"^([a-z0-9_]+):")
+
 
 def _validate_browse_media_source(value: dict[str, Any]) -> dict[str, Any]:
     if not value.get(CONF_ENTITY_ID) and not value.get(CONF_MEDIA_SOURCE):
@@ -128,7 +139,6 @@ MEDIA_PLAYER_SCHEMA = vol.Schema(
         vol.Optional(CONF_ICON): cv.template,
         vol.Optional(CONF_PICTURE): cv.template,
         vol.Optional(CONF_VARIABLES): cv.SCRIPT_VARIABLES_SCHEMA,
-        vol.Optional(CONF_ATTRIBUTES): vol.Schema({cv.string: cv.template}),
         vol.Optional(CONF_DEVICE_CLASS): cv.string,
         vol.Optional(CONF_GLOBAL_TEMPLATE): cv.template,
         vol.Optional(CONF_STATE): cv.template,
@@ -157,7 +167,7 @@ async def async_setup_platform(
     hass: HomeAssistant,
     config: ConfigType,
     async_add_entities: AddEntitiesCallback,
-    discovery_info: DiscoveryInfoType | None = None,
+    discovery_info: DiscoveryInfoType | None = None,  # noqa: ARG001
 ) -> None:
     """Set up the template media players."""
     media_player_configs: dict[str, ConfigType] = config[CONF_MEDIA_PLAYERS]
@@ -184,9 +194,7 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
         unique_id: str | None = config.get(CONF_UNIQUE_ID, name)
         global_template = config.get(CONF_GLOBAL_TEMPLATE)
         prefix = (
-            global_template.template
-            if isinstance(global_template, Template)
-            else ""
+            global_template.template if isinstance(global_template, Template) else ""
         )
         name_template = config.get(CONF_NAME)
         static_name = name.replace("_", " ").title()
@@ -220,6 +228,9 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
         TemplateEntity.__init__(self, hass, config, unique_id)
         if not name_has_template:
             self._attr_name = static_name
+        # Use the configuration key as object id, like the legacy template
+        # platforms do. Entities that are already registered keep their id.
+        self.entity_id = f"{MEDIA_PLAYER_DOMAIN}.{name}"
 
         self._availability_template: Template | None = config.get(CONF_AVAILABILITY)
         self._icon_template: Template | None = config.get(CONF_ICON)
@@ -243,28 +254,34 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
         )
         self._global_template: Template | None = global_template
         self._state_template: Template | None = config.get(CONF_STATE)
-        self._attribute_templates: dict[str, Template] = config.get(CONF_ATTRIBUTES)
 
         self._service_scripts = {
             service: Script(hass, service_script, name, MEDIA_PLAYER_DOMAIN)
             for service, service_script in cast(
-                dict[str, Sequence[dict[str, Any]]], config.get(CONF_SERVICE_SCRIPTS)
+                "dict[str, Sequence[dict[str, Any]]]", config.get(CONF_SERVICE_SCRIPTS)
             ).items()
         }
         self._source_scripts = {
             source: Script(hass, source_script, name, MEDIA_PLAYER_DOMAIN)
             for source, source_script in cast(
-                dict[str, Sequence[dict[str, Any]]], config.get(CONF_SOURCE_SCRIPTS)
+                "dict[str, Sequence[dict[str, Any]]]", config.get(CONF_SOURCE_SCRIPTS)
             ).items()
         }
         self._sound_mode_scripts = {
             sound_mode: Script(hass, sound_mode_script, name, MEDIA_PLAYER_DOMAIN)
             for sound_mode, sound_mode_script in cast(
-                dict[str, Sequence[dict[str, Any]]], config.get(CONF_SOUND_MODE_SCRIPTS)
+                "dict[str, Sequence[dict[str, Any]]]",
+                config.get(CONF_SOUND_MODE_SCRIPTS),
             ).items()
         }
 
         self._state: MediaPlayerState | None = None
+        self._tracked_entity_ids: set[str] = set()
+        self._player_entity_id: str | None = None
+        self._player_template: Template | None = (
+            config.get(CONF_ATTRIBUTES) or {}
+        ).get("player")
+        self._unsub_track_media_players: CALLBACK_TYPE | None = None
 
     def _script_run_variables(
         self, extra: dict[str, Any] | None = None
@@ -293,44 +310,83 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
         self.add_template_attribute(
             "_state", self._state_template, None, self._update_state
         )
+        self.add_template_attribute(
+            "player", self._player_template, None, self._update_player
+        )
         await super().async_added_to_hass()
+        self.async_on_remove(self._async_untrack_media_players)
+        self._async_track_media_players()
+
+    @callback
+    def _async_track_media_players(self) -> None:
+        """Follow state changes of the base player and the declared player."""
+        entity_ids = {
+            entity_id
+            for entity_id in (
+                self._base_media_player_entity_id,
+                self._player_entity_id,
+            )
+            if entity_id and entity_id != self.entity_id
+        }
+        if entity_ids == self._tracked_entity_ids:
+            return
+        self._async_untrack_media_players()
+        self._tracked_entity_ids = entity_ids
+        if entity_ids:
+            self._unsub_track_media_players = async_track_state_change_event(
+                self.hass, sorted(entity_ids), self._async_media_player_changed
+            )
+
+    @callback
+    def _update_player(self, result: Any) -> None:
+        """Follow the player of the `player` attribute."""
+        player_id = None
+        if isinstance(result, str) and result.strip().startswith("media_player."):
+            player_id = result.strip()
+        self._player_entity_id = player_id
+        self._async_track_media_players()
+
+    @callback
+    def _async_untrack_media_players(self) -> None:
+        if self._unsub_track_media_players is not None:
+            self._unsub_track_media_players()
+            self._unsub_track_media_players = None
+        self._tracked_entity_ids = set()
+
+    @callback
+    def _async_media_player_changed(self, _event: Event[EventStateChangedData]) -> None:
+        """Write the state again when a followed media player changes."""
+        self.async_write_ha_state()
+
+    def _inherited_attribute(self, name: str, default: Any) -> Any:
+        """Return a media attribute of the template attributes or the base player.
+
+        Template attributes take precedence, then the base media player, then
+        the default of the media player entity.
+        """
+        if (value := self._template_extra_attr(name)) is not None:
+            return value
+        if (base := self._base_media_player_entity) is not None:
+            return getattr(base, name)
+        return default
 
     @property
     def _base_media_player_entity(self) -> MediaPlayerEntity | None:
-        if self._base_media_player_entity_id:
-            component: EntityComponent[MediaPlayerEntity] = self.hass.data[
-                MEDIA_PLAYER_DOMAIN
-            ]
-            if entity := component.get_entity(self._base_media_player_entity_id):
-                return entity
-        return None
+        return self._media_player_entity(self._base_media_player_entity_id)
 
     @property
     def _browse_media_entity(self) -> MediaPlayerEntity | None:
-        if self._browse_media_entity_id:
-            component: EntityComponent[MediaPlayerEntity] = self.hass.data[
-                MEDIA_PLAYER_DOMAIN
-            ]
-            if entity := component.get_entity(self._browse_media_entity_id):
-                return entity
-        return None
+        return self._media_player_entity(self._browse_media_entity_id)
 
     @property
     def _search_media_entity(self) -> MediaPlayerEntity | None:
-        if self._search_media_entity_id:
-            component: EntityComponent[MediaPlayerEntity] = self.hass.data[
-                MEDIA_PLAYER_DOMAIN
-            ]
-            if entity := component.get_entity(self._search_media_entity_id):
-                return entity
-        return None
+        return self._media_player_entity(self._search_media_entity_id)
 
     def _media_player_entity(self, entity_id: str | None) -> MediaPlayerEntity | None:
-        if not entity_id:
+        if not entity_id or entity_id == self.entity_id:
             return None
-        component: EntityComponent[MediaPlayerEntity] = self.hass.data[
-            MEDIA_PLAYER_DOMAIN
-        ]
+        if (component := self.hass.data.get(MEDIA_PLAYER_DATA_COMPONENT)) is None:
+            return None
         return component.get_entity(entity_id)
 
     def _template_extra_attr(self, key: str) -> Any:
@@ -360,9 +416,7 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
         return None
 
     def _active_media_player(self) -> MediaPlayerEntity | None:
-        if entity := self._media_player_entity(self._declared_player_id()):
-            return entity
-        return None
+        return self._media_player_entity(self._declared_player_id())
 
     def _child_picture_url(self) -> str | None:
         entity_id = self._declared_player_id()
@@ -381,6 +435,7 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the template attributes with cleaned up picture URLs."""
         extra = dict(super().extra_state_attributes or {})
         if not self._declared_player_id():
             return extra
@@ -396,23 +451,34 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
 
     @property
     def media_image_url(self) -> str | None:
+        """Return the URL of the media image."""
         if self._declared_player_id():
             if player := self._active_media_player():
                 if url := player.media_image_url:
                     return url
             return self._child_picture_url()
-        return super().media_image_url
+        return self._inherited_attribute("media_image_url", super().media_image_url)
+
+    def _image_from_base(self) -> MediaPlayerEntity | None:
+        """Return the base player when the media image comes from it."""
+        if self._template_extra_attr("media_image_url") is not None:
+            return None
+        return self._base_media_player_entity
 
     @property
     def media_image_remotely_accessible(self) -> bool:
+        """Return whether the media image URL can be reached from outside."""
         if self._declared_player_id():
             # Avoid injecting this entity's own proxy URL as
             # entity_picture_local; the more-info dialog prefers that field.
             return False
+        if (base := self._image_from_base()) is not None:
+            return base.media_image_remotely_accessible
         return super().media_image_remotely_accessible
 
     @property
     def media_image_hash(self) -> str | None:
+        """Return a hash of the media image."""
         if self._declared_player_id():
             if player := self._active_media_player():
                 if image_hash := player.media_image_hash:
@@ -431,12 +497,15 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
         return super().entity_picture
 
     async def async_get_media_image(self) -> tuple[bytes | None, str | None]:
+        """Return the media image bytes and content type."""
         if self._declared_player_id():
             if player := self._active_media_player():
                 return await player.async_get_media_image()
             if url := self._child_picture_url():
                 return await self._async_fetch_image_from_cache(url)
             return None, None
+        if (base := self._image_from_base()) is not None:
+            return await base.async_get_media_image()
         return await super().async_get_media_image()
 
     def _browse_source_domain(self, source_config: dict[str, Any]) -> str | None:
@@ -477,7 +546,9 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
     def _decode_browse_id(
         self, media_content_id: str | None
     ) -> tuple[str, str | None, str | None] | None:
-        if not media_content_id or not media_content_id.startswith(BROWSE_PAYLOAD_PREFIX):
+        if not media_content_id or not media_content_id.startswith(
+            BROWSE_PAYLOAD_PREFIX
+        ):
             return None
         try:
             payload = json.loads(media_content_id[len(BROWSE_PAYLOAD_PREFIX) :])
@@ -542,7 +613,9 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
         return media_id
 
     def _browse_source_for_item(self, item: BrowseMedia) -> str | None:
+        """Return the browse media source a search result belongs to."""
         media_id = item.media_content_id or ""
+        lowered = media_id.lower()
         media_type = str(item.media_content_type or "").lower()
         if domain := self._media_source_domain(media_id):
             if matched := self._source_for_media_source_domain(domain):
@@ -550,35 +623,32 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
 
         radio_key = None
         spotify_key = None
-        plex_key = None
         for key, source_config in self._browse_media_sources.items():
             domain = self._browse_source_domain(source_config) or ""
             media_source = source_config.get(CONF_MEDIA_SOURCE) or ""
             start_id = source_config.get(CONF_MEDIA_CONTENT_ID) or ""
-            if domain == "plex":
-                plex_key = key
-            if domain in {"spotify"} or media_source == "spotify":
+            if spotify_key is None and "spotify" in {domain, media_source}:
                 spotify_key = key
-            if (
+            if radio_key is None and (
                 start_id == "radio"
                 or media_source == "radio_browser"
                 or domain in {"radio_browser", "radio"}
             ):
                 radio_key = key
 
-        lowered = media_id.lower()
-        if (
-            media_type == "radio"
-            or "radio" in lowered
-            or lowered.startswith("radio://")
-        ):
+        if media_type == "radio" or "radio" in lowered:
             return radio_key or spotify_key
-        if lowered.startswith(("spotify:", "spotify://")):
-            return spotify_key
-        if lowered.startswith(("plex:", "plex://")):
-            return plex_key
-        if lowered.startswith("library://"):
-            return spotify_key or radio_key
+
+        # URIs like spotify:track:... or plex://... belong to the source of
+        # the integration with that name.
+        if scheme := _URI_SCHEME.match(lowered):
+            if matched := self._source_for_media_source_domain(scheme.group(1)):
+                return matched[0]
+            if scheme.group(1) in {"spotify", "plex"}:
+                return None
+
+        # Anything else, e.g. library:// items of Music Assistant, is played
+        # through the Spotify source, then the radio source.
         return spotify_key or radio_key
 
     async def _async_play_on_source(
@@ -596,9 +666,7 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
                 "No playable entity configured for this browse media source."
             )
         if is_media_source_id(media_id):
-            play_item = await async_resolve_media(
-                self.hass, media_id, entity.entity_id
-            )
+            play_item = await async_resolve_media(self.hass, media_id, entity.entity_id)
             media_id = async_process_play_media_url(self.hass, play_item.url)
             media_type = MediaType.MUSIC
         media_id = self._normalize_play_media_id(entity, media_id)
@@ -640,9 +708,7 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
         try:
             if inspect.iscoroutinefunction(browse_fn):
                 return await browse_fn(**kwargs)
-            return await self.hass.async_add_executor_job(
-                partial(browse_fn, **kwargs)
-            )
+            return await self.hass.async_add_executor_job(partial(browse_fn, **kwargs))
         except HomeAssistantError:
             raise
         except Exception as err:
@@ -732,7 +798,7 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
                 )
             )
         return BrowseMedia(
-            title=self.name or "Media",
+            title=(self.name if isinstance(self.name, str) else None) or "Media",
             media_class=MediaClass.DIRECTORY,
             media_content_type="apps",
             media_content_id="",
@@ -761,7 +827,7 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
     def add_template_attribute(
         self,
         attribute: str,
-        template: Template,
+        template: Template | None,
         validator: Callable[[Any], Any] | None = None,
         on_update: Callable[[Any], None] | None = None,
         none_on_template_error: bool = False,
@@ -781,6 +847,139 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
             on_update,
             none_on_template_error,
         )
+
+    @property
+    def app_id(self) -> str | None:
+        """Return the ID of the current running app."""
+        return self._inherited_attribute("app_id", super().app_id)
+
+    @property
+    def app_name(self) -> str | None:
+        """Return the name of the current running app."""
+        return self._inherited_attribute("app_name", super().app_name)
+
+    @property
+    def group_members(self) -> list[str] | None:
+        """Return the players grouped with this player."""
+        return self._inherited_attribute("group_members", super().group_members)
+
+    @property
+    def is_volume_muted(self) -> bool | None:
+        """Return whether the volume is muted."""
+        return self._inherited_attribute("is_volume_muted", super().is_volume_muted)
+
+    @property
+    def media_album_artist(self) -> str | None:
+        """Return the album artist of the playing media."""
+        return self._inherited_attribute(
+            "media_album_artist", super().media_album_artist
+        )
+
+    @property
+    def media_album_name(self) -> str | None:
+        """Return the album of the playing media."""
+        return self._inherited_attribute("media_album_name", super().media_album_name)
+
+    @property
+    def media_artist(self) -> str | None:
+        """Return the artist of the playing media."""
+        return self._inherited_attribute("media_artist", super().media_artist)
+
+    @property
+    def media_channel(self) -> str | None:
+        """Return the channel of the playing media."""
+        return self._inherited_attribute("media_channel", super().media_channel)
+
+    @property
+    def media_content_id(self) -> str | None:
+        """Return the content ID of the playing media."""
+        return self._inherited_attribute("media_content_id", super().media_content_id)
+
+    @property
+    def media_content_type(self) -> MediaType | str | None:
+        """Return the content type of the playing media."""
+        return self._inherited_attribute(
+            "media_content_type", super().media_content_type
+        )
+
+    @property
+    def media_duration(self) -> int | None:
+        """Return the duration of the playing media in seconds."""
+        return self._inherited_attribute("media_duration", super().media_duration)
+
+    @property
+    def media_episode(self) -> str | None:
+        """Return the episode of the playing media."""
+        return self._inherited_attribute("media_episode", super().media_episode)
+
+    @property
+    def media_playlist(self) -> str | None:
+        """Return the playlist of the playing media."""
+        return self._inherited_attribute("media_playlist", super().media_playlist)
+
+    @property
+    def media_position(self) -> int | None:
+        """Return the position of the playing media in seconds."""
+        return self._inherited_attribute("media_position", super().media_position)
+
+    @property
+    def media_position_updated_at(self) -> datetime | None:
+        """Return when the media position was last updated."""
+        return self._inherited_attribute(
+            "media_position_updated_at", super().media_position_updated_at
+        )
+
+    @property
+    def media_season(self) -> str | None:
+        """Return the season of the playing media."""
+        return self._inherited_attribute("media_season", super().media_season)
+
+    @property
+    def media_series_title(self) -> str | None:
+        """Return the series of the playing media."""
+        return self._inherited_attribute(
+            "media_series_title", super().media_series_title
+        )
+
+    @property
+    def media_title(self) -> str | None:
+        """Return the title of the playing media."""
+        return self._inherited_attribute("media_title", super().media_title)
+
+    @property
+    def media_track(self) -> int | None:
+        """Return the track number of the playing media."""
+        return self._inherited_attribute("media_track", super().media_track)
+
+    @property
+    def repeat(self) -> RepeatMode | None:
+        """Return the repeat mode."""
+        return self._inherited_attribute("repeat", super().repeat)
+
+    @property
+    def shuffle(self) -> bool | None:
+        """Return whether shuffle is enabled."""
+        return self._inherited_attribute("shuffle", super().shuffle)
+
+    @property
+    def sound_mode(self) -> str | None:
+        """Return the current sound mode."""
+        return self._inherited_attribute("sound_mode", super().sound_mode)
+
+    @property
+    def source(self) -> str | None:
+        """Return the current input source."""
+        return self._inherited_attribute("source", super().source)
+
+    @property
+    def volume_level(self) -> float | None:
+        """Return the volume level between 0 and 1."""
+        return self._inherited_attribute("volume_level", super().volume_level)
+
+    @property
+    def volume_step(self) -> float:
+        """Return the step size for volume up and down."""
+        return self._inherited_attribute("volume_step", super().volume_step)
 
     @property
     def device_class(self) -> MediaPlayerDeviceClass | None:
@@ -879,12 +1078,12 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
             return list(self._source_scripts.keys())
 
         if self._base_media_player_entity:
-            return self._base_media_player_entity.source_list
+            return self._base_media_player_entity.source_list or []
 
         return []
 
     @property
-    def sound_mode_list(self) -> list | list[str] | None:
+    def sound_mode_list(self) -> list[str] | None:
         """List of available sound modes."""
         if self._sound_mode_scripts:
             return list(self._sound_mode_scripts.keys())
@@ -1152,9 +1351,7 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
         if decoded := self._decode_browse_id(media_content_id):
             source_key, inner_type, inner_id = decoded
             if source_key not in self._browse_media_sources:
-                raise HomeAssistantError(
-                    f"Unknown browse media source '{source_key}'"
-                )
+                raise HomeAssistantError(f"Unknown browse media source '{source_key}'")
             return await self._async_browse_source(source_key, inner_type, inner_id)
 
         if self._browse_media_sources and not media_content_id:
@@ -1228,7 +1425,9 @@ class TemplateMediaPlayer(TemplateEntity, MediaPlayerEntity):
                     raise HomeAssistantError(
                         "Search media script returned media items with invalid structure."
                     )
-                browse_media_entries.append(self._build_browse_media(result_media_entry))
+                browse_media_entries.append(
+                    self._build_browse_media(result_media_entry)
+                )
             return SearchMedia(result=browse_media_entries)
 
         if self._search_media_entity:
