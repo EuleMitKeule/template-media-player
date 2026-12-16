@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns:
+          - "*"
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: chore
+    groups:
+      dev-tools:
+        patterns:
+          - ruff
+          - ty
+          - pytest-cov
+    ignore:
+      # Home Assistant and its test package are updated together by hand.
+      - dependency-name: homeassistant
+      - dependency-name: pytest-homeassistant-custom-component
