@@ -13,16 +13,27 @@ keywords = [
     "home-assistant-integration",
 ]
 classifiers = [
-    "Intended Audience :: Users",
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: End Users/Desktop",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
-description = ""
+description = "A custom component for Home Assistant to create media players from templates and scripts."
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.14.2"
 version = "0.0.0"
-dependencies = []
+
+[dependency-groups]
+dev = [
+    "ruff",
+    "ty",
+    "homeassistant==2026.10.4",
+]
+test = [
+    "pytest-homeassistant-custom-component==0.13.375",
+    "pytest-cov",
+]
 
 [project.urls]
 Repository = "https://github.com/eulemitkeule/template-media-player"
@@ -30,25 +41,84 @@ Documentation = "https://github.com/eulemitkeule/template-media-player/blob/mast
 Changelog = "https://github.com/EuleMitKeule/template-media-player/releases"
 Issues = "https://github.com/eulemitkeule/template-media-player/issues"
 
-[dependency-groups]
-dev = [
-    "mypy>=1.14",
-    "ruff>=0.9",
-]
+[tool.uv]
+package = false
+
+[tool.ty.environment]
+python-version = "3.14"
+
+[tool.ty.src]
+include = ["custom_components"]
+
+[tool.ty.rules]
+possibly-unresolved-reference = "error"
+# Home Assistant declares entity attributes as cached properties that can be
+# set through _attr_* attributes. Overriding them with plain properties is the
+# documented way to compute them, but ty reports it as a read-only override.
+incompatible-property-override = "ignore"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["custom_components/template_media_player"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
 
 [tool.ruff]
-target-version = "py313"
-src = ["custom_components"]
+target-version = "py314"
 
 [tool.ruff.lint]
-ignore = ["SIM102"]
+select = [
+    "A",
+    "ARG",
+    "ASYNC",
+    "B",
+    "C4",
+    "D",
+    "E",
+    "F",
+    "FLY",
+    "I",
+    "LOG",
+    "PERF",
+    "PIE",
+    "PL",
+    "PT",
+    "RET",
+    "RUF",
+    "SIM",
+    "T20",
+    "TC",
+    "UP",
+    "W",
+]
+ignore = [
+    "E501",
+    "SIM102",
+    "PLR0911",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+    "PLR2004",
+    "TC001",
+    "TC002",
+    "TC003",
+]
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
+force-sort-within-sections = true
+known-first-party = ["custom_components", "tests"]
+known-third-party = ["homeassistant"]
+split-on-trailing-comma = false
 
-[tool.mypy]
-python_version = "3.13"
-ignore_missing_imports = true
-pretty = true
-show_error_codes = true
-files = ["custom_components"]
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**.py" = ["D", "ARG", "PLC0415"]

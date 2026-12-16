@@ -1,0 +1,28 @@
+homeassistant:
+  name: Smoke test
+  time_zone: UTC
+  unit_system: metric
+
+logger:
+  default: warning
+
+media_player:
+  - platform: fake_player
+  - platform: template_media_player
+    media_players:
+      without_sources:
+        base_media_player_entity_id: media_player.base_without_sources
+      follows_base:
+        base_media_player_entity_id: media_player.base
+      scripted:
+        name: Scripted
+        global_template: "{% set mode = 'playing' %}"
+        state: "{{ mode }}"
+        attributes:
+          mode: "{{ mode }}"
+        service_scripts:
+          media_pause:
+            - event: smoke_media_pause
+        source_scripts:
+          TV:
+            - event: smoke_source_tv
