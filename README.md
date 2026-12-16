@@ -1,9 +1,13 @@
-# Template Media Player
-
+<!-- ha-marketplace:exclude-start -->
 [![My Home Assistant](https://img.shields.io/badge/Home%20Assistant-%2341BDF5.svg?style=flat&logo=home-assistant&label=My)](https://my.home-assistant.io/redirect/hacs_repository/?owner=EuleMitKeule&repository=template-media-player&category=integration)
 
 ![GitHub License](https://img.shields.io/github/license/eulemitkeule/template-media-player)
 ![GitHub Sponsors](https://img.shields.io/github/sponsors/eulemitkeule?logo=GitHub-Sponsors)
+
+[![Code Quality](https://github.com/EuleMitKeule/template-media-player/actions/workflows/quality.yml/badge.svg)](https://github.com/EuleMitKeule/template-media-player/actions/workflows/quality.yml)
+<!-- ha-marketplace:exclude-end -->
+
+# Template Media Player
 
 > [!NOTE]
 > This integration is strongly inspired by [media_player.template](https://github.com/Sennevds/media_player.template).<br>
@@ -13,14 +17,32 @@ With Template Media Player you can create media player entities in Home Assistan
 You can define any attribute you want and create custom behaviour for all services supported by the `media_player` domain.<br>
 This allows you to combine your existing media players into a single entity for improved usability and control or to create completely new media players from scratch.
 
+### Template Media Player or the built-in template media player?
+
+Since Home Assistant 2026.11 the [Template](https://www.home-assistant.io/integrations/template/) integration can create media players too. It covers state and attribute templates, actions for all services and media players set up in the UI. Use it if that is all you need.
+
+Template Media Player adds:
+
+* `base_media_player_entity_id`: take over everything you do not define yourself from another media player
+* Browsing and searching media, either through other media players, scripts or several libraries shown as folders
+* `global_template` to share template code between all templates
+* `source_scripts` and `sound_mode_scripts`: one script per source and sound mode instead of templates for the lists
+* The `player` attribute to show the album art of the media player that is currently playing
+
+## Requirements
+
+Home Assistant 2026.3 or newer.
+
 ## Installation
 
-You can install this integration using the custom repository option in [HACS](https://hacs.xyz/).<br>
+<!-- ha-marketplace:exclude-start -->
+Click the badge at the top of this page, or add the repository by hand:
 
-1. Add the repository URL to the list of custom repositories in HACS
-2. Select and install the integration in HACS
-3. Restart Home Assistant
-4. Configure your entities
+* **Home Assistant 2026.11 or newer**: open **Settings → Marketplace**, click **Add from link**, enter `EuleMitKeule/template-media-player` and install *Template Media Player*.
+* **Older versions**: install [HACS](https://hacs.xyz/), open its menu (⋮) in the top right corner, choose **Custom repositories** and add `https://github.com/EuleMitKeule/template-media-player` with the type *Integration*. Then download *Template Media Player* in HACS.
+<!-- ha-marketplace:exclude-end -->
+
+Restart Home Assistant after installing and add your media players to `configuration.yaml`.
 
 ## Configuration
 
@@ -39,6 +61,8 @@ media_player:
         state: "on"
 ```
 
+The key of a media player, `my_media_player` in the example, is the object ID of its entity (`media_player.my_media_player`) and its unique ID unless you set `unique_id`. Media players that already exist keep their entity ID.
+
 ### Templates
 
 All main options and all elements of the `attributes` object can be defined using Jinja2 templates:
@@ -46,7 +70,7 @@ All main options and all elements of the `attributes` object can be defined usin
 ```yaml
 # ...
 state: >
-  {% if states('media_player.something") == "on" %}
+  {% if states("media_player.something") == "on" %}
     idle
   {% else %}
     off
@@ -127,14 +151,15 @@ media_player:
         #...
         source_scripts:
           Plex:
-            - service: media_player.turn_on
-              data_template:
+            - action: media_player.turn_on
+              target:
                 entity_id: media_player.tv
             - delay:
                 seconds: 3
-            - service: media_player.select_source
-              data_template:
+            - action: media_player.select_source
+              target:
                 entity_id: media_player.tv
+              data:
                 source: Plex
 ```
 
@@ -151,8 +176,8 @@ media_player:
         #...
         service_scripts:
           turn_on:
-            - service: media_player.turn_on
-              data_template:
+            - action: media_player.turn_on
+              target:
                 entity_id: media_player.tv
 ```
 
@@ -168,9 +193,10 @@ media_player:
         #...
         source_scripts:
           Plex:
-            - service: media_player.select_source
-              data_template:
+            - action: media_player.select_source
+              target:
                 entity_id: media_player.tv
+              data:
                 source: Plex
 ```
 
@@ -186,15 +212,40 @@ media_player:
         #...
         sound_mode_scripts:
           Bass Boost:
-            - service: media_player.select_sound_mode
-              data_template:
+            - action: media_player.select_sound_mode
+              target:
                 entity_id: media_player.soundbar
-                source: Bass Boost
+              data:
+                sound_mode: Bass Boost
 ```
 
 ### Base Media Player
 
 You can specify an entity using the `base_media_player_entity_id` option to inherit all supported behaviour and attributes from, when the behaviour or attribute is not implemented by the template media player.
+
+* Without a `state` template the template media player has the state of the base media player.
+* Media attributes like `volume_level`, `media_title`, `media_position` or `source` and the album art are taken from the base media player. An attribute of the same name in `attributes` takes precedence.
+* `source_list` and `sound_mode_list` are taken from the base media player unless you define `source_scripts` or `sound_mode_scripts`.
+* Services without a script are passed to the base media player.
+* The template media player updates whenever the base media player changes.
+
+```yaml
+media_player:
+  - platform: template_media_player
+    media_players:
+      living_room:
+        base_media_player_entity_id: media_player.tv
+        attributes:
+          # Show the volume of the soundbar instead of the TV.
+          volume_level: "{{ state_attr('media_player.soundbar', 'volume_level') }}"
+        service_scripts:
+          volume_set:
+            - action: media_player.volume_set
+              target:
+                entity_id: media_player.soundbar
+              data:
+                volume_level: "{{ volume }}"
+```
 
 ### Browse And Search Media
 
@@ -270,3 +321,27 @@ media:
     can_play: true
     can_expand: false
 ```
+
+<!-- ha-marketplace:exclude-start -->
+## Development
+
+The project uses [uv](https://docs.astral.sh/uv/).
+
+```shell
+uv sync --all-groups
+uv run ruff check .
+uv run ruff format .
+uv run ty check
+uv run pytest --cov
+```
+
+Tests run against a real Home Assistant instance using [pytest-homeassistant-custom-component](https://github.com/MatthewFlamm/pytest-homeassistant-custom-component). That package is not released for every Home Assistant version, so `tests/smoke/run.py` additionally starts the newest Home Assistant release with the integration:
+
+```shell
+uv venv .venv-smoke
+uv pip install --python .venv-smoke homeassistant home-assistant-frontend numpy
+.venv-smoke/bin/python tests/smoke/run.py
+```
+
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/), releases are created by semantic-release.
+<!-- ha-marketplace:exclude-end -->

@@ -1,5 +1,7 @@
 {
     "name": "Template Media Player",
+    "homeassistant": "2026.3.0",
     "render_readme": true,
-    "homeassistant": "2025.8"
+    "zip_release": true,
+    "filename": "template_media_player.zip"
 }
